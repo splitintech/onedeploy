@@ -1,4 +1,25 @@
-# onedeploy
+# OneDeploy
+
+**See what a deployment would change before giving a provider permission to run it.**
+
+![OneDeploy command help showing discovery, planning, status and rollback operations](docs/screenshots/overview.png)
+
+*Local command output. No project was deployed or billed.*
+
+[Install](#install-from-a-reviewed-checkout) · [Walk through an existing project](#existing-project-three-steps) · [Operator guides](#guides)
+
+## Choose a starting point
+
+| What you already have | Where to start | What to review |
+| --- | --- | --- |
+| A source checkout | `onedeploy tui --wizard --path /absolute/path/to/your/project` | Discovered services, proposed build commands and any unresolved choices. |
+| A manifest in version control | `onedeploy plan --manifest path/to/manifest.yaml` | Target project, environment, resources and the plan you intend to approve. |
+| An automation client | Use `--json` and follow discovery, resolution and planning in order. | Surface unresolved inputs to a person. Keep the final deployment decision separate. |
+| An interrupted operation | Inspect status and logs before choosing whether to resume or roll back. | Compare the recorded operation with the provider state before starting anything new. |
+
+For a first run, stop at the plan. Check that the account and project match the environment you intend to change. Provider actions can consume paid resources. The [acceptance record](docs/UX_ACCEPTANCE.md) identifies which paths have been exercised.
+
+### Supported workflows
 
 > **AutoDeploy engineering preview:** This branch adds [source-bound plans, a durable rollout/controller library, an executable Whisper worker and guarded GitHub release workflows](docs/AUTODEPLOY_QUICKSTART.md). Local tests do not establish live GPU qualification. [Acceptance status](docs/AUTODEPLOY_ACCEPTANCE.md) separates implemented features from unrun cloud tests; [provider expansion](docs/PROVIDER_EXPANSION_PLAN.md) keeps planned vendors distinct from supported adapters.
 
