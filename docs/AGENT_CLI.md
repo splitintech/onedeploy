@@ -1,6 +1,6 @@
 # Agent-facing CLI contract
 
-A local agent uses the same Onedeploy executable, discovery/resolution model, provider adapters and execution engine as the human interface. No LLM account, agent-specific SDK, built-in MCP server or privileged deployment service is required. Invoke commands as argument arrays, not interpolated shell strings.
+A shell-capable agent uses the same OneDeploy executable, discovery/resolution model, provider adapters and execution engine as the human interface. Invoke commands as argument arrays. Hosts that provide only MCP can use the optional local read-only bridge below.
 
 **Experimental 0.2.0a1 increment:** `discover`, `resolve`, `export`, `import`, `config validate --profile`, `inspect --profile`, `plan --profile` and `tui --wizard` are additions. Manifest-based commands remain available. Read [the exact importer subsets](IMPORTERS.md); a recognized config is not a complete deployment specification or proof of provider compatibility.
 
@@ -52,6 +52,8 @@ onedeploy deploy --plan "$work/plan.json" --approve-plan REVIEWED_PLAN_ID \
 ```
 
 This is a **real mutation**, not a simulation mode. It can create resources, transmit selected runtime values and incur charges. There is no global `--yes` authorization bypass. Offline tests simulate transport; the production CLI does not silently substitute a fake deployment.
+
+The remote-inspected plan has a 15-minute approval window. Review the target and exact ID before the recorded `expires_at` UTC Unix timestamp. A rejected decision requires no deploy call. A missing or different ID yields `approval_required`, and an expired or older undated plan yields `stale_plan`. Generate a fresh inspected plan and obtain fresh authorization after expiry.
 
 6. Observe the returned deployment ID and layered verification. Reconcile any uncertainty instead of retrying a write:
 
@@ -125,6 +127,29 @@ Material input/source/provider/answer changes require re-discovery/resolution or
 A successful status/reconciliation command only means the observation completed. Inspect `local_state`, provider state and verification layers. `provider_accepted`, `process_running`, `readiness_passed`, `application_checks_passed`, `ingress_verified` and `application_qualified` are distinct. One declared protected route passing negative and authenticated checks does not prove every route's access control or production suitability.
 
 `logs --follow --json` emits newline-delimited result envelopes for changed bounded snapshots and a terminal result. Identical consecutive snapshots are suppressed; changed snapshots can overlap. It is not a lossless incremental stream. Ctrl-C ends polling with exit 8 and does not stop the cloud deployment. Logs can contain private application data despite best-effort redaction; request them deliberately and never forward them automatically.
+
+| Command | Result fields to read |
+| --- | --- |
+| `discover` | `status` distinguishes `ready`, `input_required`, `conflict` and `unsupported_capability` inside the success envelope. |
+| `resolve` | `result.kind=profile` on success, or typed missing/conflicting/unsupported questions under `error.details`. |
+| `inspect`, `config validate` | `operations`, `capabilities`, `remote_inspected`, or `valid` and resolved variable names. |
+| `plan`, `rollback` | `phase=planned`, `id`, reviewed `manifest.target` and `remote_preconditions`. An inspected plan has `issued_at` and `expires_at`. |
+| `deploy` | An `approved` progress event follows the durable write-ahead receipt and precedes provider operations. Final receipt `phase=executed` records accepted operations. `phase=healthy` also requires a correlated revision and successful declared readiness and application probes. |
+| `status` | `local_state` and verification `layers` come from the journal. Live `phase=healthy` requires the same deployment generation to remain active. `--local-only` omits provider reads and reports the recorded phase and layers. |
+| `logs` | Bounded snapshots on supported transports. The Daytona CLI returns `unsupported`; SDK selection is explicit and requires replanning. |
+| `resume` | `reconciliation_required` offers readback and an `observation_id`. An operator can record completion without proposing another write, or assert nonexecution when the evidence justifies a separately approved recovery. |
+
+## Local MCP access
+
+From a reviewed checkout with Python 3.11 or newer, install `'.[mcp]'` in the host environment. The exact alpha has no PyPI release. Use the wheel built from the source for reproducible artifact installation. Configure the MCP client to launch the absolute path to that environment's `onedeploy` executable with stdio:
+
+```text
+onedeploy mcp --root /absolute/path/to/reviewed-project --state-dir /absolute/path/to/private-receipts
+```
+
+The project root is selected at host startup. `discover` and `resolve` accept a provider and, for resolution, normal typed answers. `plan` is an offline preview and does not create a file, load runtime secrets or inspect provider credentials. `status` is available when the host specifies an existing private receipt directory and only reads receipts for the selected project. `schema` returns the same contract as the shell CLI. Plan previews require clean Git source by default. A host can explicitly allow dirty-source previews with `--allow-dirty`.
+
+The MCP client receives the ordinary JSON envelope as structured content. It has no deploy, approval, provider log, remote inspection or recovery-write tool. Use the shell CLI and separate operator approval for any provider mutation. This interface has been exercised using the official Python MCP client over a local stdio subprocess. Hosted transport is unavailable.
 
 
 ## Installed provider authentication and Daytona transports

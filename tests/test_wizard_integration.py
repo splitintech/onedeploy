@@ -1,4 +1,5 @@
 """Real discovery/profile/planner paths with no provider calls or handwritten manifests."""
+import asyncio
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -40,8 +41,19 @@ async def fill(app, pilot, answers):
     await pilot.pause()
 
 
+async def wait_for_compose_prompts(app, pilot):
+    required = {"dependencies.0.variable", "storage.0.resource_id", "storage.0.attachment"}
+    async with asyncio.timeout(15):
+        while True:
+            mounted = {question["field"] for index, question in enumerate(app.question_fields)
+                       if app.query(f"#questions #answer-{index}")}
+            if required <= mounted and not app.query_one("#resolve-project", Button).disabled:
+                return
+            await pilot.pause(0.01)
+
+
 @pytest.mark.asyncio
-async def test_real_compose_dependency_storage_to_identical_plan_without_yaml(tmp_path):
+async def test_real_compose_dependency_storage_to_identical_plan_without_yaml(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     (project / "Dockerfile").write_text("FROM python:3.12-slim\nEXPOSE 8000\nCMD [\"python\", \"app.py\"]\n")
@@ -50,16 +62,39 @@ async def test_real_compose_dependency_storage_to_identical_plan_without_yaml(tm
     compose.write_text("services:\n  api:\n    build: .\n    ports: [\"8000\"]\n    depends_on: [database]\n    volumes: [\"data:/data\"]\n  database:\n    image: postgres:16\nvolumes:\n  data: {}\n")
     originals = {item.name: item.read_bytes() for item in project.iterdir()}
     app = DeploymentWizard(path=compose, allow_dirty=True)
+    discovery_rendering = asyncio.Event()
+    continue_discovery = asyncio.Event()
+    rendered = []
+    render = app._render_questions
+
+    async def hold_discovery_render(data):
+        rendered.append(data.get("service") or data.get("kind"))
+        if not discovery_rendering.is_set():
+            discovery_rendering.set()
+            await continue_discovery.wait()
+        await render(data)
+
+    monkeypatch.setattr(app, "_render_questions", hold_discovery_render)
     values = {"name": "fixture", "runtime.port": 8000, "target.account": "acct", "target.project": "project", "target.environment": "env", "target.service": "service", "dependencies.0.kind": "postgres", "dependencies.0.variable": "DATABASE_URL", "dependencies.0.tls": True, "dependencies.0.required": True, "storage.0.resource_id": "existing-volume", "storage.0.kind": "volume", "storage.0.single_writer": True, "storage.0.attachment": "attach"}
     async with app.run_test(size=(60, 24)) as pilot:
         await press(app, "provider-next")
         await press(app, "discover")
+        async with asyncio.timeout(15):
+            await discovery_rendering.wait()
+        try:
+            candidate = next(item for item in app.discovery["candidates"] if item["service"] == "api")
+            select = app.query_one("#candidate", Select)
+            select.value = candidate["id"]
+            select_task = asyncio.create_task(app.on_select_changed(Select.Changed(select, candidate["id"])))
+            await asyncio.sleep(0)
+            assert len(rendered) == 1
+            assert app.query_one("#resolve-project", Button).disabled
+        finally:
+            continue_discovery.set()
+        await select_task
         await settle(app, pilot)
-        candidate = next(item for item in app.discovery["candidates"] if item["service"] == "api")
-        app.query_one("#candidate", Select).value = candidate["id"]
-        await pilot.pause()
-        assert any(q["field"] == "dependencies.0.variable" for q in app.question_fields)
-        assert any(q["field"] == "storage.0.resource_id" for q in app.question_fields)
+        await wait_for_compose_prompts(app, pilot)
+        assert rendered[-1] == "api"
         await fill(app, pilot, values)
         await press(app, "resolve-project")
         await settle(app, pilot)

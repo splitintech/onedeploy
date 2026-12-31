@@ -11,13 +11,18 @@ def register(sub):
     group = sub.add_parser('autodeploy', help='Opt-in immutable GPU release planning')
     group.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
     actions = group.add_subparsers(dest='autodeploy_action', required=True)
-    for name in ('init', 'validate', 'plan', 'apply', 'status', 'reconcile', 'rollback', 'drain', 'serve', 'setup', 'capabilities'):
+    for name in ('init', 'validate', 'plan', 'apply', 'status', 'reconcile', 'rollback', 'drain', 'serve', 'setup', 'capabilities', 'qualification'):
         p = actions.add_parser(name)
         p.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
         if name == 'capabilities':
             p.add_argument('--provider')
             p.add_argument('--workload')
             p.add_argument('--require', action='append', default=[])
+        if name == 'qualification':
+            p.add_argument('--provider', required=True)
+            p.add_argument('--path', help='Optionally check provider-specific local file signals without executing them')
+            p.add_argument('--target', action='append', default=[], metavar='FIELD=VALUE', help='Explicit nonsecret qualification input')
+            p.add_argument('--observe', action='store_true', help='Opt in to supported read-only native Git API reads against the exact target')
         if name == 'init':
             p.add_argument('--provider', choices=['daytona'], default='daytona')
             p.add_argument('--output', default='autodeploy.json')
@@ -113,6 +118,9 @@ def bind_adapter_runtime(adapter, release):
 
 def dispatch(args):
     action = args.autodeploy_action
+    if action == 'qualification':
+        from .expansion import qualification
+        return qualification(args.provider, path=args.path, values=args.target, observe=args.observe)
     if action == 'capabilities':
         from .capabilities import provider_capabilities
         if args.workload:

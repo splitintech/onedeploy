@@ -24,8 +24,16 @@ class ProviderCapability:
     reference: str = ''
 
     def to_dict(self):
+        expansion = "native_read_only" if self.provider in {"vercel", "render", "cloudflare", "cloud_run", "heroku", "fly", "replicate"} else "local_worksheet"
+        if self.hold:
+            expansion = "held"
+        elif self.strategy == "not_service_deployment":
+            expansion = "workspace_lifecycle_only"
+        elif self.existing_general_adapter:
+            expansion = "existing_adapter"
         return {**asdict(self), 'workloads': list(self.workloads),
-                'live_qualified': False, 'account_connection_verified': False}
+                'live_qualified': False, 'account_connection_verified': False,
+                'readiness_interface': expansion}
 
 
 # Native candidates require official product-generation and selected-account
@@ -57,7 +65,9 @@ PROVIDERS = (
 def provider_capabilities(provider=None):
     """Versioned machine-readable inventory; names are not executable plugins."""
     if provider is None:
-        return {'schema_version': SCHEMA_VERSION, 'providers': [item.to_dict() for item in PROVIDERS]}
+        return {'schema_version': SCHEMA_VERSION, 'providers': [item.to_dict() for item in PROVIDERS],
+                'agent_access': {'shell_cli': 'approved_execution', 'stdio_mcp': 'read_only_optional',
+                                 'hosted_mcp': 'unavailable'}}
     if not isinstance(provider, str):
         raise OnedeployError('invalid_config', 'Provider ID must be a string.')
     found = next((item for item in PROVIDERS if item.provider == provider), None)
@@ -101,7 +111,8 @@ def negotiate(provider, *, workload, required=(), native_observation=None):
     for item in dict.fromkeys(required):
         # Daytona is the first implemented lifecycle, but offline tests are not
         # live provider evidence. GPU inference is distinct from general hosting.
-        operations[item] = ('offline_tested' if provider == 'daytona' and strategy == 'orchestrated_adapter' else 'unverified')
+        operations[item] = ('offline_tested' if provider == 'daytona' and workload == 'gpu_inference'
+                            and strategy == 'orchestrated_adapter' and item != 'branch_trigger' else 'unverified')
     return {'schema_version': SCHEMA_VERSION, 'provider': provider, 'workload': workload,
             'strategy': strategy, 'implemented': capability['autodeploy_implemented'],
             'live_qualified': False, 'execution_authorized': False,

@@ -96,8 +96,25 @@ def test_timeout_immediately_terminates_without_replay(setup):
 
 def test_timeout_never_replays_even_legacy_retry_flag(setup):
     c,t,clock,e=setup; c.allow_retries=True; t.fail_infer=True
+    release_timeout = threading.Event()
+    infer = t.infer
+
+    def gated_infer(*args):
+        assert release_timeout.wait(5)
+        return infer(*args)
+
+    t.infer = gated_infer
     c.submit(payload()); c.tick(); c.tick()
-    wait(c,state='timed_out'); clock[0]+=11; t.fail_infer=False
+    # Force the timeout to contend with the same lock used by a running tick.
+    # The worker fences the job immediately; the next tick owns termination.
+    with c.store.locked():
+        release_timeout.set()
+        next(iter(c._futures)).result(timeout=5)
+        assert c.get_job('job1')['state'] == 'uncertain'
+        assert 'terminate' not in t.calls
+    c.tick()
+    assert c.get_job('job1')['state'] == 'timed_out'
+    clock[0]+=11; t.fail_infer=False
     c.tick(); c.tick()
     assert c.get_job('job1')['attempts']==1
     assert t.calls.count('infer')==1 and t.calls.count('terminate')==1
