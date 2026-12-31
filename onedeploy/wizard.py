@@ -6,6 +6,7 @@ and workers never invent provider commands or retry an uncertain write.
 """
 from __future__ import annotations
 
+from asyncio import Lock
 from copy import deepcopy
 import hashlib
 import json
@@ -169,6 +170,7 @@ class DeploymentWizard(App):
         self.review_binding = None
         self.deployment_id = None
         self.busy = False
+        self._form_update = Lock()
         self.cancel_event = Event()
         self._revision = 0
         self._submitted: set[str] = set()
@@ -304,8 +306,7 @@ class DeploymentWizard(App):
         self.query_one(f"#{target}").focus(scroll_visible=False)
 
     def _refresh_controls(self):
-        for control in self.query("Input, Select, Checkbox, Button, TextArea"):
-            control.disabled = self.busy and control.id != "cancel"
+        updating = self.busy or self._form_update.locked()
         available = {
             "resolve-project": self.discovery is not None,
             "review-plan": self.profile is not None,
@@ -322,8 +323,9 @@ class DeploymentWizard(App):
             "remove-variable": bool(self._added_variables),
             "runtime-profile": self._profile_inferred and self.discovery is not None,
         }
-        for ident, enabled in available.items():
-            self.query_one(f"#{ident}").disabled = self.busy or not enabled
+        for control in self.query("Input, Select, Checkbox, Button, TextArea"):
+            ident = control.id
+            control.disabled = (updating and ident != "cancel") or not available.get(ident, True)
 
     def invalidate(self, *, profile=False, discovery=False):
         self._revision += 1
@@ -365,7 +367,7 @@ class DeploymentWizard(App):
         # selection. Ignore obsolete events rather than resetting a newly
         # rendered imported profile or mounting duplicate question controls.
         actual = control.text if isinstance(control, TextArea) else control.value
-        if actual != value:
+        if not control.is_attached or actual != value:
             return False
         previous = self._baseline.get(control.id, value)
         self._baseline[control.id] = value
@@ -388,11 +390,23 @@ class DeploymentWizard(App):
         self._refresh_controls()
 
     async def on_select_changed(self, event: Select.Changed):
-        if not self._changed(event.select, event.value):
-            return
         ident = event.select.id or ""
-        if ident == "provider" and event.value is not Select.NULL:
-            self.provider = str(event.value)
+        if ident in {"provider", "candidate"}:
+            async with self._form_update:
+                if not self._changed(event.select, event.value):
+                    return
+                await self._change_selection(ident, event.value)
+        elif not self._changed(event.select, event.value):
+            return
+        elif ident == "runtime-profile" or ident.startswith("answer-"):
+            self.invalidate(profile=True)
+        elif ident == "outcome":
+            self.invalidate()
+        self._refresh_controls()
+
+    async def _change_selection(self, ident, value):
+        if ident == "provider" and value is not Select.NULL:
+            self.provider = str(value)
             self.invalidate(discovery=True)
             self.variable_keys = []
             self.variable_specs = {}
@@ -412,15 +426,8 @@ class DeploymentWizard(App):
                 self._assign("env-file", "")
             self.answers = {}
             self._assign("trust-code", False)
-            if self.discovery and event.value is not Select.NULL:
-                await self._show_candidate(str(event.value))
-        elif ident == "runtime-profile":
-            self.invalidate(profile=True)
-        elif ident.startswith("answer-"):
-            self.invalidate(profile=True)
-        elif ident == "outcome":
-            self.invalidate()
-        self._refresh_controls()
+            if self.discovery and value is not Select.NULL:
+                await self._show_candidate(str(value))
 
     def on_text_area_changed(self, event: TextArea.Changed):
         if self._changed(event.text_area, event.text_area.text):
@@ -507,15 +514,15 @@ class DeploymentWizard(App):
 
     async def _render_questions(self, data: dict):
         container = self.query_one("#questions")
-        await container.remove_children()
-        self.question_fields = self._expand_questions(self._question_list(data))
-        for index, question in enumerate(self.question_fields):
+        questions = self._expand_questions(self._question_list(data))
+        widgets = []
+        for index, question in enumerate(questions):
             field, kind = question["field"], question.get("type", "string")
             ident = f"answer-{index}"
             prior = _get_path(self.answers, field)
-            await container.mount(Label(f"{field} · {kind}: {question.get('reason', 'Choose an explicit value')}", markup=False))
+            widgets.append(Label(f"{field} · {kind}: {question.get('reason', 'Choose an explicit value')}", markup=False))
             if "fixed" in question:
-                await container.mount(Static("Preserved from source: " + str(question["fixed"]), markup=False))
+                widgets.append(Static("Preserved from source: " + str(question["fixed"]), markup=False))
                 continue
             choices = question.get("choices")
             if choices:
@@ -525,21 +532,25 @@ class DeploymentWizard(App):
             elif kind == "boolean":
                 control = Select([("Yes", "true"), ("No", "false")], prompt="Choose yes or no", value=str(prior).lower() if prior is not None else Select.NULL, id=ident)
             elif kind in {"array", "array[string]"}:
-                await container.mount(Static("One exact argument per line. No shell evaluation or splitting. Blank lines are not arguments.", markup=False))
+                widgets.append(Static("One exact argument per line. No shell evaluation or splitting. Blank lines are not arguments.", markup=False))
                 control = TextArea("\n".join(prior) if isinstance(prior, list) else "", id=ident)
                 control.styles.height = 5
             else:
                 control = Input(str(prior) if prior is not None else "", placeholder="Enter the explicit value", id=ident)
             self._baseline[ident] = control.text if isinstance(control, TextArea) else control.value
-            await container.mount(control)
+            widgets.append(control)
         guidance = [question for question in data.get("conflicts", []) if question.get("field") in {"candidate", "source", "provider"}]
         if guidance:
-            await container.mount(Static("Choose or correct the local source; these conflicts cannot be overridden by an answer.\n" + json.dumps(guidance, indent=2, sort_keys=True), markup=False))
+            widgets.append(Static("Choose or correct the local source; these conflicts cannot be overridden by an answer.\n" + json.dumps(guidance, indent=2, sort_keys=True), markup=False))
         unsupported = data.get("unsupported", [])
         if unsupported:
-            await container.mount(Static("BLOCKED: unsupported mappings are never silently dropped.\n" + json.dumps(unsupported, indent=2, sort_keys=True), markup=False))
-        if not self.question_fields and not unsupported:
-            await container.mount(Static("No additional nonsecret questions for this selection. Review its source trust below.", markup=False))
+            widgets.append(Static("BLOCKED: unsupported mappings are never silently dropped.\n" + json.dumps(unsupported, indent=2, sort_keys=True), markup=False))
+        if not questions and not unsupported:
+            widgets.append(Static("No additional nonsecret questions for this selection. Review its source trust below.", markup=False))
+        self.question_fields = []
+        await container.remove_children()
+        await container.mount_all(widgets)
+        self.question_fields = questions
 
     def _enter_source_scope(self, root, candidate_id, manifest):
         # Track selection independently from answers, which are reset during
@@ -590,19 +601,21 @@ class DeploymentWizard(App):
         if not preserve:
             previous = {}
         container = self.query_one("#runtime-values")
-        await container.remove_children()
-        self.variable_specs = manifest.get("variables", {})
-        self.variable_keys = list(self.variable_specs)
-        for index, key in enumerate(self.variable_keys):
-            spec = self.variable_specs[key]
+        specs = manifest.get("variables", {})
+        widgets = []
+        for index, (key, spec) in enumerate(specs.items()):
             kind = spec.get("type", "string")
             required = "required" if spec.get("required", "required_if" not in spec) else "conditional" if "required_if" in spec else "optional"
-            await container.mount(Label(f"{key} · {kind} · {required} · source {spec.get('source', 'env:' + key)}", markup=False))
+            widgets.append(Label(f"{key} · {kind} · {required} · source {spec.get('source', 'env:' + key)}", markup=False))
             control = Input(previous.get(key, ""), password=bool(spec.get("secret", True)), placeholder="Leave blank to use selected .env / environment source", id=f"variable-{index}")
             self._baseline[control.id] = control.value
-            await container.mount(control)
-        if not self.variable_keys:
-            await container.mount(Static("No runtime variables declared by the selected configuration.", markup=False))
+            widgets.append(control)
+        if not specs:
+            widgets.append(Static("No runtime variables declared by the selected configuration.", markup=False))
+        await container.remove_children()
+        await container.mount_all(widgets)
+        self.variable_specs = specs
+        self.variable_keys = list(specs)
 
     def _collect_answers(self) -> dict:
         answers = deepcopy(self.answers)
@@ -728,13 +741,15 @@ class DeploymentWizard(App):
         if action == "cancel":
             self.action_cancel_operation()
             return
-        if self.busy:
+        if self.busy or self._form_update.locked():
             return
         if action in {"add-variable", "remove-variable"}:
             try:
-                await self._edit_variable(action)
+                async with self._form_update:
+                    await self._edit_variable(action)
             except OnedeployError as exc:
                 self.show_error(exc)
+            self._refresh_controls()
             return
         if action == "provider-next":
             self.show_step(2)
@@ -944,6 +959,14 @@ class DeploymentWizard(App):
         self.call_from_thread(self.say, f"Deployment phase: {event.get('phase', 'working')}. Cancellation is not remote deletion.")
 
     async def finished(self, action: str, result: Any, revision: int, cancel_event: Event):
+        # Worker callbacks and selection events run in separate app-loop tasks.
+        # Let a complete form mount (including Select overlays) finish before
+        # applying the next selection or enabling actions that read the form.
+        async with self._form_update:
+            await self._finish_operation(action, result, revision, cancel_event)
+        self._refresh_controls()
+
+    async def _finish_operation(self, action: str, result: Any, revision: int, cancel_event: Event):
         self.busy = False
         if action == "operator-resolve":
             self._assign("resolution-consent", False)
@@ -1063,7 +1086,6 @@ class DeploymentWizard(App):
             if action == "deploy" or action in {"status-button", "advanced-status", "logs"}:
                 self.show_step(3)
             self.say("Read each reported result layer. Provider acceptance is not application readiness or production qualification.")
-        self._refresh_controls()
 
     def _show_result(self, result: Any):
         # Explicit logs are already best-effort redacted by the shared engine.
