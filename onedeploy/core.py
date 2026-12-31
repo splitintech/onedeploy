@@ -24,6 +24,7 @@ from .config import load_manifest, resolve_variables, validate_manifest, schema,
 from .errors import OnedeployError
 
 PLAN_VERSION=1
+PLAN_APPROVAL_SECONDS = 15 * 60
 MAX_OUTPUT=1024*1024
 MAX_STATE=16*1024*1024
 MAX_FILES=10000
@@ -103,8 +104,9 @@ def _key(root,create=False):
     return key
 
 def _git(root,args,check=True):
-    result=subprocess.run(["git","-C",str(root),*args],shell=False,capture_output=True,timeout=15,
-                          env={"PATH":os.defpath,"LANG":"C","GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":os.devnull})
+    result=subprocess.run(["git","-c","core.fsmonitor=false","-C",str(root),*args],shell=False,capture_output=True,timeout=15,
+                          env={"PATH":os.defpath,"LANG":"C","GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":os.devnull,
+                               "GIT_OPTIONAL_LOCKS":"0"})
     if check and result.returncode:
         _error("invalid_config","Could not inspect source Git state")
     return result
@@ -164,6 +166,20 @@ def _binding(root,values,create=False):
 
 def _plan_id(plan): return digest({k:v for k,v in plan.items() if k!="id"})
 
+def _stamp_plan(plan, issued_at=None):
+    plan["phase"] = "planned"
+    if plan["remote_preconditions"] is not None:
+        issued_at = int(time.time()) if issued_at is None else issued_at
+        plan.update(issued_at=issued_at, expires_at=issued_at + PLAN_APPROVAL_SECONDS)
+    plan["id"] = _plan_id(plan)
+
+
+def _require_fresh_plan(plan):
+    now = time.time()
+    if not plan.get("issued_at", now + 1) <= now < plan.get("expires_at", now):
+        _error("stale_plan", "Plan approval window is missing, has expired, or is in the future; replan and obtain fresh approval")
+
+
 def make_plan(manifest_path,env_file=None,allow_dirty=False,env_overrides=None,inspect_remote=False,plan_output=None):
     manifest_path=secure_path(manifest_path)
     manifest=load_manifest(manifest_path)
@@ -203,14 +219,16 @@ def _profile_output_path(profile, root, output):
 
 
 def _make_plan(manifest, root, manifest_path, env_file=None, allow_dirty=False,
-               env_overrides=None, inspect_remote=False, plan_output=None):
+               env_overrides=None, inspect_remote=False, plan_output=None, *, read_only=False):
     validate_manifest(manifest)
     for section,key in [("build","context"),("build","dockerfile"),("source","entrypoint")]:
         value=manifest.get(section,{}).get(key)
         if value:
             candidate=_no_symlink(root/value)
             if not candidate.is_relative_to(root): _error("invalid_config","Build paths must remain within source")
-    variables=resolve_variables(manifest,env_file,env_overrides)
+    if read_only and (inspect_remote or env_file is not None or env_overrides is not None or plan_output is not None):
+        _error("invalid_config", "Read-only previews cannot inspect provider accounts or bind private runtime values")
+    variables = manifest.get("variables", {}) if read_only else resolve_variables(manifest,env_file,env_overrides)
     adapter=_adapter(manifest); effective=_runtime_manifest(manifest,variables); adapter.validate(effective)
     excluded=[path for path in (env_file,plan_output) if path is not None]
     if env_file and plan_output and _no_symlink(env_file)==_no_symlink(plan_output):
@@ -230,7 +248,7 @@ def _make_plan(manifest, root, manifest_path, env_file=None, allow_dirty=False,
     plan={"version":PLAN_VERSION,"kind":"deploy","manifest":manifest,"manifest_path":manifest_path,
           "source":source,"adapter_version":getattr(adapter,"version","1"),"operations":operations,
           "variable_references":{k:v.get("source",f"env:{k}") for k,v in manifest.get("variables",{}).items() if k in variables},
-          "config_binding":_binding(root,variables,True),"remote_preconditions":None,
+          "config_binding":None if read_only else _binding(root,variables,True),"remote_preconditions":None,
           "warnings":["Plan approval records caller intent, not proof of human consent.",
                       "Application build/startup code is trusted executable code.",
                       "Provider resource costs are not capped by this plan.",
@@ -250,7 +268,7 @@ def _make_plan(manifest, root, manifest_path, env_file=None, allow_dirty=False,
     else:
         plan["warnings"].append("Local preview only; replan with remote inspection before execution.")
     _set_release_tag(plan,adapter,effective)
-    plan["id"]=_plan_id(plan)
+    _stamp_plan(plan)
     return plan
 
 def _set_release_tag(plan,adapter,effective):
@@ -287,7 +305,14 @@ def verify_plan(plan):
     if not isinstance(plan,dict) or plan.get("version")!=PLAN_VERSION or plan.get("id")!=_plan_id(plan):
         _error("stale_plan","Plan contents do not match the canonical plan ID")
     required={"version","kind","manifest","manifest_path","source","adapter_version","operations","variable_references","config_binding","remote_preconditions","warnings","qualification","id"}
-    if set(plan)-required-{"rollback_to","rollback_from","recovery_of","resolution_of","resolution_observation","release_tag","rollback_artifact","artifact_receipt","normalized_profile"} or required-set(plan): _error("invalid_config","Unknown or missing plan fields")
+    approval_fields = {"issued_at", "expires_at"}
+    if set(plan)-required-approval_fields-{"phase","rollback_to","rollback_from","recovery_of","resolution_of","resolution_observation","release_tag","rollback_artifact","artifact_receipt","normalized_profile"} or required-set(plan): _error("invalid_config","Unknown or missing plan fields")
+    if plan.get("phase", "planned") != "planned":
+        _error("invalid_config", "Plan phase must be planned")
+    if approval_fields.intersection(plan) and not (approval_fields <= set(plan)
+        and type(plan["issued_at"]) is int and type(plan["expires_at"]) is int
+        and 0 < plan["issued_at"] and plan["expires_at"] - plan["issued_at"] == PLAN_APPROVAL_SECONDS):
+        _error("invalid_config", "Plan approval window is malformed")
     validate_manifest(plan["manifest"])
     if plan["kind"] not in {"deploy","rollback"}: _error("unsupported","This plan kind cannot be executed")
     if plan["kind"]=="rollback" and (not isinstance(plan.get("rollback_to"),str) or not plan.get("rollback_from")):
@@ -526,6 +551,7 @@ def deploy(plan,env_file=None,approval=None,state_dir=None,env_overrides=None,ca
     if approval!=plan["id"]: _error("approval_required","Explicit approval of this exact plan is required")
     if plan["remote_preconditions"] is None:
         _error("stale_plan","Local-only preview cannot execute; regenerate with remote inspection")
+    _require_fresh_plan(plan)
     if "normalized_profile" in plan and plan["kind"] == "deploy":
         from . import discovery
         profile_manifest, profile_root = discovery.validate_profile(plan["normalized_profile"])
@@ -598,6 +624,8 @@ def deploy(plan,env_file=None,approval=None,state_dir=None,env_overrides=None,ca
         journal={"version":1,"deployment_id":deployment_id,"plan":plan,"state":"planned","operations":[],
                  "layers":{"provider_accepted":False,"deployment_observed":False,"process_running":False,"readiness_passed":False,"ingress_verified":False,"application_checks_passed":False,"application_auth_verified":False,"application_qualified":False}}
         _atomic(path,canonical(journal))
+        if event_callback:
+            event_callback({"phase": "approved", "deployment_id": deployment_id, "state": "planned"})
         if recovery_parent is not None:
             recovery_parent["state"]="recovery_planned"; recovery_parent["recovery_deployment_id"]=deployment_id
             _atomic(_journal_path(directory,plan["recovery_of"]),canonical(recovery_parent))
@@ -611,8 +639,11 @@ def deploy(plan,env_file=None,approval=None,state_dir=None,env_overrides=None,ca
                 if step.get("mutating"):
                     try:
                         _assert_preconditions(adapter,effective,plan["remote_preconditions"],_observe(adapter,effective,root),journal["operations"])
+                        if not journal["operations"]:
+                            _require_fresh_plan(plan)
                     except OnedeployError:
-                        journal["state"]="failed"; _atomic(path,canonical(journal)); raise
+                        journal["state"] = "failed" if journal["operations"] else "cancelled"
+                        _atomic(path,canonical(journal)); raise
                 executable_step=adapter.materialize_step(step,journal["operations"]) if hasattr(adapter,"materialize_step") else step
                 if hasattr(adapter,"bind_preconditions"):
                     executable_step=adapter.bind_preconditions(executable_step,plan["remote_preconditions"])
@@ -707,11 +738,35 @@ def deploy(plan,env_file=None,approval=None,state_dir=None,env_overrides=None,ca
         journal["warnings"]=["Provider acceptance is not application readiness or production qualification."]
         if not journal["layers"]["deployment_observed"]:
             journal["warnings"].append("The newly requested deployment generation has not been observed; readiness remains unverified.")
+        journal["phase"] = _receipt_phase(journal)
         _atomic(path,canonical(journal))
         if recovery_parent is not None:
             recovery_parent["state"]="recovered"
             _atomic(_journal_path(directory,plan["recovery_of"]),canonical(recovery_parent))
         return journal
+
+def _receipt_phase(journal):
+    state = journal["state"]
+    if state in {"running", "planned"}:
+        return "approved"
+    if state == "succeeded":
+        layers = journal["layers"]
+        checks_required = bool(journal["plan"]["manifest"].get("checks"))
+        if (layers.get("deployment_observed") and layers.get("readiness_passed")
+            and (not checks_required or layers.get("application_checks_passed"))):
+            return "healthy"
+        return "executed"
+    return state
+
+
+def status_receipt(deployment_id, state_dir=None, *, source_root=None):
+    directory = _no_symlink(state_dir or Path.home() / ".local" / "state" / "onedeploy")
+    journal = _read_journal(_journal_path(directory, deployment_id))
+    if source_root is not None and not _no_symlink(journal["plan"]["source"]["root"]).is_relative_to(source_root):
+        _error("invalid_config", "Deployment receipt is outside this project's source scope")
+    return {"deployment_id": deployment_id, "local_state": journal["state"],
+            "phase": _receipt_phase(journal), "layers": journal["layers"]}
+
 
 def status(deployment_id,state_dir=None):
     directory=_state_dir(state_dir=state_dir)
@@ -720,7 +775,28 @@ def status(deployment_id,state_dir=None):
     manifest=journal["plan"]["manifest"]
     step=adapter.command(_runtime_manifest(manifest,journal["plan"]["variable_references"]),"status")
     if step.get("mutating"): _error("invalid_config","Status cannot mutate provider state")
-    return {"deployment_id":deployment_id,"local_state":journal["state"],"remote":_execute(adapter,{**step,"operation":"status"},manifest,journal["plan"]["source"]["root"]),"layers":journal["layers"]}
+    remote = _remote_status(adapter, step, manifest, journal["plan"]["source"]["root"])
+    phase = _receipt_phase(journal)
+    if phase == "healthy" and (_process_state(manifest, remote) not in {"started", "running", "deployed", "success"}
+        or not _new_generation_observed(journal["plan"], remote, journal["operations"])):
+        phase = "executed"
+    return {"deployment_id":deployment_id,"local_state":journal["state"],"phase":phase,"remote":remote,"layers":journal["layers"]}
+
+
+def _remote_status(adapter, step, manifest, root):
+    if step.get("mutating"):
+        _error("invalid_config", "Status cannot mutate provider state")
+    _check_version(adapter, root)
+    # The Daytona bridges verify the observed sandbox and organization during
+    # the status command itself, including the authentication boundary.
+    if manifest["provider"] == "daytona":
+        return _execute(adapter, {**step, "operation": "status"}, manifest, root)
+    identity = _execute(adapter, {**adapter.command(manifest, "identity"), "operation": "identity"}, manifest, root)
+    remote = _execute(adapter, {**step, "operation": "status"}, manifest, root)
+    existing = {**manifest, "target": {**manifest["target"], "mode": "existing"}} if manifest["provider"] == "modal" else manifest
+    adapter.assert_target(existing, identity, remote)
+    return remote
+
 
 def resume(deployment_id,state_dir=None,resolve_with_observation=None,outcome=None):
     directory=_state_dir(state_dir=state_dir)
@@ -746,7 +822,11 @@ def _resume_locked(deployment_id,directory,journal,resolve_with_observation,outc
         recovery=json.loads(json.dumps(plan)); recovery["recovery_of"]=deployment_id
         recovery["remote_preconditions"]=_observe(adapter,manifest,plan["source"]["root"])
         _set_release_tag(recovery,adapter,manifest)
-        recovery["id"]=_plan_id(recovery)
+        issued = journal.get("recovery_issued_at", 0)
+        if time.time() >= issued + PLAN_APPROVAL_SECONDS:
+            issued = journal["recovery_issued_at"] = int(time.time())
+            _atomic(_journal_path(directory, deployment_id), canonical(journal))
+        _stamp_plan(recovery, issued)
         if plan.get("normalized_profile") and plan.get("resolution_of"):
             # A cancelled, no-write recovery may itself be resumed. Advance the
             # original resolution's exact child binding under the target lock,
@@ -784,6 +864,9 @@ def _resume_locked(deployment_id,directory,journal,resolve_with_observation,outc
         journal["operator_resolution"]={"observation_id":observation_id,"outcome":outcome,"time":int(time.time()),
                                        "verified_by_tool":False,"warning":"Explicit operator assertion, not independent proof of outcome or human consent"}
         _atomic(_journal_path(directory,deployment_id),canonical(journal))
+        if outcome == "operator-confirmed-completed":
+            return {"deployment_id":deployment_id,"state":"operator_resolved","observed":observed,"observation_id":observation_id,
+                    "mutation_performed":False,"plan":None,"next_actions":["The operator recorded completion. Inspect the resource before planning any separate recovery or rollback."]}
         recovery=json.loads(json.dumps(plan))
         recovery.pop("recovery_of",None)
         recovery["resolution_of"]=deployment_id; recovery["resolution_observation"]=observation_id
@@ -810,7 +893,7 @@ def _resume_locked(deployment_id,directory,journal,resolve_with_observation,outc
             recovery["remote_preconditions"]=_observe(adapter,effective,root)
             _set_release_tag(recovery,adapter,effective)
             recovery["warnings"].append("Earlier outcome was resolved by operator assertion; this is a separate proposed execution, not an automatic retry.")
-            recovery["id"]=_plan_id(recovery)
+            _stamp_plan(recovery)
             journal["recovery_plan_id"] = recovery["id"]
             _atomic(_journal_path(directory,deployment_id),canonical(journal))
         return {"deployment_id":deployment_id,"state":"operator_resolved","observed":observed,"observation_id":observation_id,
@@ -921,7 +1004,7 @@ def rollback(deployment_id,to,state_dir=None,replacement_name=None):
     plan["warnings"]=["Rollback restores a provider release; it does not undo data, schema migrations, or side effects.",
                       "Compatibility is asserted by the operator, not independently proven.",
                       "The previous runtime configuration and source binding must still match at apply."]
-    plan["id"]=_plan_id(plan)
+    _stamp_plan(plan)
     return plan
 
 def _artifact_rollback(current,to,directory,replacement_name):
@@ -974,7 +1057,7 @@ def _artifact_rollback(current,to,directory,replacement_name):
                       "Data, migrations, external side effects and authentication policies are not undone.",
                       "Compatibility is explicitly asserted by the operator, not independently proven."]
     if provider=="daytona": plan["warnings"].append("The original sandbox remains intact and may continue running or incurring costs; this plan creates the reviewed replacement only.")
-    plan["id"]=_plan_id(plan)
+    _stamp_plan(plan)
     return plan
 
 def logs(deployment_id,state_dir=None,follow=False):
@@ -983,6 +1066,8 @@ def logs(deployment_id,state_dir=None,follow=False):
     journal=_read_journal(_journal_path(directory,deployment_id)); plan=journal["plan"]
     adapter=_adapter(plan["manifest"]); step=adapter.command(plan["manifest"],"logs")
     if step.get("mutating"): _error("invalid_config","Logs cannot mutate provider state")
+    manifest = plan["manifest"]
+    _remote_status(adapter, adapter.command(manifest, "status"), manifest, plan["source"]["root"])
     return {"deployment_id":deployment_id,"logs":_execute(adapter,{**step,"operation":"logs"},plan["manifest"],plan["source"]["root"]),"warnings":["Application logs may contain sensitive information; redaction is best effort."]}
 
 def _listener_warnings(manifest):

@@ -150,6 +150,7 @@ class BaseAdapter:
 
 class RailwayAdapter(BaseAdapter):
     requires_binding_key = True
+    version = '2-detached-receipt'
     name = 'railway'
     target_fields = required_fields = {'account','project','environment','service'}
     profiles = {'docker-http','asgi','worker'}
@@ -191,7 +192,7 @@ class RailwayAdapter(BaseAdapter):
                 continue
             steps.insert(0,step('attach-volume:'+volume['resource_id'],['railway','volume','--project',t['project'],'--environment',t['environment'],'--service',t['service'],'attach','--volume',volume['resource_id'],'--yes','--json'],True,self.credentials))
         steps.append(step('deploy', ['railway','up','.', '--project',t['project'], '--service',t['service'],
-                                    '--environment',t['environment'],'--ci','--json'], True, self.credentials))
+                                    '--environment',t['environment'],'--detach','--json'], True, self.credentials))
         return steps
 
     def command(self, manifest, operation):
@@ -210,29 +211,16 @@ class RailwayAdapter(BaseAdapter):
 
     def parse(self, operation, stdout, binding_key=None):
         if operation == 'deploy':
-            decoder = json.JSONDecoder()
-            cursor, records = 0, []
-            while cursor < len(stdout):
-                while cursor < len(stdout) and stdout[cursor].isspace():
-                    cursor += 1
-                if cursor == len(stdout):
-                    break
-                try:
-                    value, cursor = decoder.raw_decode(stdout,cursor)
-                except ValueError:
-                    fail('Railway deployment result did not match its JSON stream contract','provider_failed')
-                if isinstance(value,dict):
-                    records.append(value)
-            required = {'deploymentId','projectId','environmentId','serviceId','status'}
-            if not records or not required <= records[-1].keys():
-                fail('Railway did not return a bound deployment identifier','provider_failed')
-            result = records[-1]
-            if any(not isinstance(result[k],str) or not IDENTIFIER.fullmatch(result[k]) for k in required):
-                fail('Railway deployment identifiers were malformed','provider_failed')
+            # The pinned existing-project --detach JSON response contains the
+            # deployment ID and logs URL. The attached CI stream only reports
+            # terminal state, and the new-project response has a different shape.
+            result = safe_json(stdout)
+            if (not isinstance(result,dict) or set(result) != {'deploymentId','logsUrl'}
+                or not isinstance(result['logsUrl'],str) or not isinstance(result['deploymentId'],str)
+                or not IDENTIFIER.fullmatch(result['deploymentId'])):
+                fail('Railway did not return the exact existing-project deployment receipt','provider_failed')
             return {'provider_command_completed':True,'readiness_verified':False,
-                    'deployment_id':result['deploymentId'],
-                    'accepted_project_id':result['projectId'],'accepted_environment_id':result['environmentId'],
-                    'accepted_service_id':result['serviceId'],'provider_status':result['status']}
+                    'deployment_id':result['deploymentId']}
         if operation.startswith('attach-volume:'):
             data = safe_json(stdout)
             if not isinstance(data,dict) or data.get('success') is not True:
@@ -304,7 +292,7 @@ class RailwayAdapter(BaseAdapter):
     def assert_target(self, manifest, identity, inspection):
         t = manifest['target']
         if t['account'] not in {identity.get('id'),identity.get('email')}:
-            fail('Railway authenticated account does not match target','authentication_failed')
+            fail('Railway authenticated account does not match target; use the email from the pinned CLI identity response','authentication_failed')
         if inspection.get('id') != t['project']:
             fail('Observed Railway project differs from target','stale_plan')
         if not any(e.get('id') == t['environment'] for e in inspection.get('environments', [])):
@@ -475,6 +463,8 @@ class ModalAdapter(BaseAdapter):
             return {'identity':identity,'inspection':{'exists':False,'app':t['app'],'environment':t['environment']}}
         if inspection.get('description') != t['app']:
             fail('Modal app name does not match target','stale_plan')
+        if inspection.get('environment_name') not in (None, t['environment']):
+            fail('Modal app environment differs from the explicit target','stale_plan')
         # info is explicitly scoped by environment; IDs rather than names cannot bypass it.
         if t['app'].startswith('ap-'):
             fail('Modal deployment targets must be existing app names, not app IDs','invalid_config')

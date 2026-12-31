@@ -71,6 +71,8 @@ def parser():
             c.add_argument("--deployment", required=True)
         if name in {"deploy", "status", "logs", "resume", "rollback", "tui"}:
             c.add_argument("--state-dir")
+        if name == "status":
+            c.add_argument("--local-only", action="store_true", help="Read the local receipt without contacting the provider")
         if name in {"resume", "rollback"}:
             c.add_argument("--plan-out")
         if name == "resume":
@@ -96,6 +98,10 @@ def parser():
             c.add_argument("--directory", default=".")
     from .autodeploy.cli import register
     register(sub)
+    mcp = sub.add_parser("mcp", help="Serve local read-only agent tools over stdio")
+    mcp.add_argument("--root", required=True, help="Restrict tools to one local project directory")
+    mcp.add_argument("--state-dir", help="Optional existing directory of project deployment receipts")
+    mcp.add_argument("--allow-dirty", action="store_true", help="Permit offline previews of uncommitted or non-Git source")
     return p
 
 
@@ -338,6 +344,8 @@ def dispatch(args):
         return core.deploy(core.read_plan(args.plan), env_file=args.env_file,
                            approval=args.approve_plan, state_dir=args.state_dir, event_callback=event_writer())
     if cmd == "status":
+        if args.local_only:
+            return core.status_receipt(args.deployment, state_dir=args.state_dir)
         return core.status(args.deployment, state_dir=args.state_dir)
     if cmd == "logs":
         print("Provider logs may contain private data; redaction is best-effort.", file=sys.stderr)
@@ -396,6 +404,10 @@ def main(argv=None):
         command = args.command + (" validate" if args.command == "config" else "")
         if args.command == "autodeploy":
             command += " " + args.autodeploy_action
+        if args.command == "mcp":
+            from .mcp_stdio import serve
+            serve(args.root, state_dir=args.state_dir, allow_dirty=args.allow_dirty)
+            return 0
         machine = args.json
         result = dispatch(args)
         output, code = envelope(command, result=result), 0

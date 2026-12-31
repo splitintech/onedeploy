@@ -35,7 +35,7 @@ def test_railway_secret_stdin_and_exact_target():
     assert steps[0]['argv'] == ['railway','variable','set','API_KEY','--stdin','--skip-deploys','--project','proj','--service','svc','--environment','env']
     assert steps[0]['stdin_env_keys'] == ['API_KEY']
     assert steps[0]['stdin_format'] == 'raw'
-    assert steps[-1]['argv'] == ['railway','up','.','--project','proj','--service','svc','--environment','env','--ci','--json']
+    assert steps[-1]['argv'] == ['railway','up','.','--project','proj','--service','svc','--environment','env','--detach','--json']
 
 
 def test_railway_inspection_projects_secret_fields_out():
@@ -256,11 +256,21 @@ def test_railway_pinned_status_environment_instances_and_trusted_domain():
 
 
 def test_railway_deploy_binds_returned_id_and_discards_logs_urls():
-    text='{"message":"synthetic-secret"}\n'+json.dumps({'deploymentId':'dep-123','projectId':'proj','environmentId':'env','serviceId':'svc','status':'SUCCESS','logsUrl':'https://private.example/?token=secret'})
+    text=json.dumps({'deploymentId':'dep-123','logsUrl':'https://private.example/?token=secret'})
     result=get_adapter('railway').parse('deploy',text)
     assert result['deployment_id']=='dep-123'
     assert 'secret' not in json.dumps(result)
     assert result['readiness_verified'] is False
+
+
+@pytest.mark.parametrize('response', [
+    {'status': 'success'},
+    {'deploymentId': 'dep-123', 'projectId': 'new-project', 'logsUrl': 'https://example.invalid'},
+])
+def test_railway_unbound_attached_and_provisioning_responses_are_rejected(response):
+    with pytest.raises(OnedeployError) as exc:
+        get_adapter('railway').parse('deploy', json.dumps(response))
+    assert exc.value.code == 'provider_failed'
 
 
 def test_modal_success_without_version_remains_unbound():

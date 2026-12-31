@@ -143,7 +143,7 @@ onedeploy rollback --deployment DEPLOYMENT_ID --to v3 --plan-out rollback-plan.j
 
 For an uncertain outcome, `resume` may return an observation ID. Only after an operator independently resolves the outcome may a caller pair `--resolve-with-observation OBSERVATION_ID` with `--outcome operator-confirmed-completed` or `--outcome operator-confirmed-not-executed`. This records an operator assertion, not independently verified truth. Knowing the observation ID is not authorization; agents must preserve their own approval policy. The TUI exposes the same explicit assertion with a separate consent control; it does not infer or make the assertion on your behalf.
 
-Recovery and rollback are not permission bypasses. They require known state and a reviewed plan. Unsupported operations fail explicitly rather than pretend to succeed. A built-in MCP server and cloud-hosted agent control plane are not prerequisites for using the CLI.
+Recovery and rollback require known state and a freshly reviewed plan. For agent hosts, the shell CLI can apply approved plans. Hosts with local stdio MCP support can use the optional read-only bridge for discovery, offline previews and local receipt reads. [Agent CLI and MCP setup](AGENT_CLI.md)
 
 ## Application responsibilities
 

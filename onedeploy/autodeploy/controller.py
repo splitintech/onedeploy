@@ -150,7 +150,7 @@ class Controller:
                 row = db.execute('SELECT * FROM ctl_workers WHERE deployment=? AND operation=?',
                                  (self.deployment_id, job['operation'])).fetchone()
         if row is not None:
-            self._terminate(row, self.store.get(row['release']))
+            self._terminate_outside_tick(row)
         return self.get_job(job_id)
 
     def _workers(self, db):
@@ -189,8 +189,19 @@ class Controller:
                            (worker['operation'],self.deployment_id))
             row=db.execute('SELECT * FROM ctl_workers WHERE operation=? AND deployment=?',
                            (worker['operation'],self.deployment_id)).fetchone()
-        if row is not None and row['pending']=='terminate':
-            self._terminate(row,self.store.get(row['release']))
+        if changed and row is not None:
+            self._terminate_outside_tick(row)
+
+    def _terminate_outside_tick(self, row):
+        # Cancellation and a late return from an inference thread share the
+        # reconciler's provider-operation lock. The persisted fence survives
+        # a busy tick or a crash and is observed on the next tick.
+        try:
+            with self.store.locked():
+                self._terminate(row, self.store.get(row['release']))
+        except OnedeployError as exc:
+            if exc.code != 'locked':
+                raise
 
     def _quarantine_worker(self, row):
         with self.store.connect() as db:
@@ -203,7 +214,10 @@ class Controller:
                               (row['operation'],self.deployment_id)).fetchone()
 
     def _terminate(self, row, release):
-        if not row['worker']:
+        with self.store.connect() as db:
+            row = db.execute("SELECT * FROM ctl_workers WHERE deployment=? AND operation=? AND state!='deleted' AND pending='terminate'",
+                             (self.deployment_id, row['operation'])).fetchone()
+        if row is None or not row['worker']:
             return
         try:
             # No graceful-drain prerequisite: the caller explicitly authorizes
